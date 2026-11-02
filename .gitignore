@@ -58,3 +58,4 @@ dkms.conf
 .DS_Store
 .cache
 ft_ping
+ft_ping_tests

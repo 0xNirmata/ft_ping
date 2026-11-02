@@ -1,136 +1,122 @@
 #include <errno.h>
-#include <netdb.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ft_ping.h"
 
-static void update_stats(rtt_stat_t *stats, double rtt) {
-	if (rtt < stats->min) stats->min = rtt;
-	if (rtt > stats->max) stats->max = rtt;
-	stats->sum += rtt;
-	stats->sum_squared += rtt * rtt;
+static void init_ping(ping_t *ping) {
+	memset(ping, 0, sizeof(*ping));
+	ping->socket_fd = -1;
+	ping->opts.ttl = DEFAULT_TTL;
+	ping->ident = (uint16_t)(getpid() & 0xFFFF);
+	stats_init(&ping->stats);
 }
 
-static int handle_send(ping_t *def, icmp_t *datagram, response_t *response,
-					   uint16_t sequence) {
-	if (create_icmp_datagram(datagram) == -1) return -1;
-	datagram->sequence = htons(sequence);
-	datagram->checksum = 0;
-	datagram->checksum = calculate_checksum(datagram, sizeof(*datagram));
+static void handle_reply(ping_t *ping, const packet_t *pkt,
+						 const received_t *rx) {
+	struct timespec now;
+	rtt_t rtt = {false, 0};
+	bool dup;
 
-	if (ping_send(def, datagram, response) == -1) return -1;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+		rtt = compute_rtt(pkt, now);
+	dup = stats_is_duplicate(&ping->stats, pkt->sequence);
+	if (!pkt->checksum_ok)
+		print_checksum_mismatch(rx->from);
+	stats_record_reply(&ping->stats, pkt->sequence);
+	if (rtt.valid)
+		stats_record_rtt(&ping->stats, rtt.ms);
+	print_echo_reply(pkt, rx->from, rtt, dup);
+}
 
-	def->packet_sent++;
-	g_signals &= ~SIG_ALRM_BIT;
+static void handle_packet(ping_t *ping, const received_t *rx) {
+	packet_t pkt;
+
+	PING_PRINT_BYTES(rx->buffer, rx->length);
+	pkt = classify_packet(rx->buffer, rx->length, ping->ident,
+						  ping->dest_addr.sin_addr);
+	switch (pkt.kind) {
+	case PACKET_TOO_SHORT:
+		print_packet_too_short(rx->length, rx->from);
+		break;
+	case PACKET_ICMP_ERROR:
+		print_icmp_error(&pkt, rx->from, ping->opts.verbose);
+		break;
+	case PACKET_ECHO_REPLY:
+		handle_reply(ping, &pkt, rx);
+		break;
+	case PACKET_IGNORED:
+		PING_DEBUG("ignored packet: kind=%d type=%u", (int)pkt.kind,
+				   (unsigned)pkt.type);
+		break;
+	}
+}
+
+static int receive_and_handle(ping_t *ping) {
+	received_t rx;
+	int ret = receive_packet(ping, &rx);
+
+	if (ret > 0)
+		handle_packet(ping, &rx);
+	return ret < 0 ? -1 : 0;
+}
+
+static int run(ping_t *ping) {
+	int ret;
+
+	if (send_echo_request(ping) < 0)
+		return -1;
+	if (start_timer() < 0) {
+		print_error("setitimer: %s", strerror(errno));
+		return -1;
+	}
+	while (!g_stop) {
+		if (g_tick) {
+			g_tick = 0;
+			if (send_echo_request(ping) < 0)
+				return -1;
+		}
+		ret = wait_for_packet(ping);
+		if (ret < 0 || (ret > 0 && receive_and_handle(ping) < 0))
+			return -1;
+		if (ret > 0)
+			deliver_pending_signals(ping);
+	}
 	return 0;
 }
 
-static int handle_recv(ping_t *def, response_t *response, ssize_t n) {
-	response->recv_bytes = n;
-	int icmp_type = check_icmp_type(response);
+static int ping_main(int ac, char **av, ping_t *ping) {
+	parse_result_t parsed;
 
-	if (icmp_type != ICMP_FOR_US) {
-		if (def->verbose_flag &&
-			(icmp_type == ICMP_ANOMALY || icmp_type == ICMP_BAD_CHECKSUM))
-			print_verbose_error(response, icmp_type);
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	parsed = parse_options(ac, av, &ping->opts);
+	if (parsed == PARSE_HELP) {
+		print_help(av[0]);
 		return 0;
 	}
-
-	def->packet_received++;
-	double rtt = print_recv_packet(response);
-
-	if (rtt < 0) return -1;
-
-	update_stats(&def->stats, rtt);
-	return 0;
-}
-
-int run(ping_t *def, icmp_t *datagram, response_t *response) {
-	if (DEBUG_FLAG) debug("=== entered RUN function ===");
-
-	uint16_t sequence = 0;
-
-	printf("PING %s (%s): %d data bytes\n", def->target, def->resolved_target,
-       (int)PAYLOAD_SIZE);
-	fflush(stdout);
-
-	// Set TTL pour les tests si nécessaire
-	if (TTL_TEST_FLAG == 1) {
-		int ttl = 1;
-		setsockopt(def->socket_fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+	if (parsed == PARSE_ERROR) {
+		print_usage_hint(av[0]);
+		return EXIT_USAGE;
 	}
-
-	// Envoyer le premier paquet immédiatement avant de démarrer le timer
-	if (handle_send(def, datagram, response, sequence++) == -1) {
-		return -1;
-	}
-
-	// Démarrer le timer (qui déclenchera les envois suivants toutes les secondes)
-	if (start_timer() == -1) {
-		fatal("timer couldn't start");
-		return -1;
-	}
-
-	while (!(g_signals & SIG_INT_BIT)) {
-		response->src_len = sizeof(response->src_addr);
-
-		ssize_t n = recvfrom(def->socket_fd, response->recv_buffer, BUFFER_SIZE,
-							 0, (struct sockaddr *)&response->src_addr,
-							 &response->src_len);
-
-		if (n < 0) {
-			if (errno != EINTR) {
-				fatal("recvfrom failed");
-				return -1;
-			}
-			if ((g_signals & SIG_ALRM_BIT) &&
-				handle_send(def, datagram, response, sequence++) == -1)
-					return -1;
-			continue;
-		}
-
-		if (handle_recv(def, response, n) == -1) return -1;
-	}
-
-	if (DEBUG_FLAG) debug("=== exited RUN function ===");
-	return 0;
+	if (open_socket(ping) < 0 || resolve_target(ping) < 0
+		|| setup_signals(ping) < 0)
+		return 1;
+	print_ping_header(ping);
+	if (run(ping) < 0)
+		return 1;
+	print_statistics(ping);
+	return ping->stats.received == 0 ? 1 : 0;
 }
 
 int main(int ac, char **av) {
-	if (DEBUG_FLAG) {
-		debug("=== entered main function ===");
-	}
+	ping_t ping;
+	int status;
 
-	ping_t def = {0};
-	icmp_t datagram = {0};
-	response_t response = {0};
-
-	if (ac <= 1) {
-		usage(av[0], "MAIN :: ac <= 1");
-		exit(2);
-	}
-	set_sigaction();
-	if (parse_ping(ac, av, &def) == -1) {
-		return (1);
-	}
-	if (resolve_addr(&def) == -1) {
-		return (1);
-	}
-
-	if (run(&def, &datagram, &response) == -1) {
-		return (1);
-	}
-
-	print_exiting_stats(&def);
-	cleanup(&def);
-
-	if (DEBUG_FLAG) {
-		debug("=== exited main function ===");
-	}
-	return ((def.packet_received == 0) ? 1 : 0);
+	init_ping(&ping);
+	status = ping_main(ac, av, &ping);
+	close_socket(&ping);
+	return status;
 }

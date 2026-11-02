@@ -6,7 +6,9 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include <sys/time.h>
+#include <stddef.h>
+#include <time.h>
+#include <sys/types.h>
 #include <netinet/in.h>
 
 #define RESET "\033[0m"
@@ -19,40 +21,36 @@
 #define CYAN "\033[36m"
 #define WHITE "\033[37m"
 
-#define DEBUG_FLAG 0
-#define TTL_TEST_FLAG 0
-#define DEBUG_TXT RED "DEBUG" RESET
+/* `make ttltest` builds with -DTTL_TEST: packets leave with TTL 1 */
+#ifdef TTL_TEST
+# define DEFAULT_TTL 1
+#else
+# define DEFAULT_TTL 0 /* 0 keeps the system default */
+#endif
 
 #define BUFFER_SIZE 1024
 #define PAYLOAD_SIZE 56
+#define ICMP_HEADER_SIZE 8
+#define IP_MIN_HEADER_SIZE 20
+#define IP_MAX_HEADER_SIZE 60
+#define HOSTNAME_SIZE 256
+#define SEQUENCE_COUNT 65536
+#define EXIT_USAGE 64 /* inetutils exits with EX_USAGE on a usage error */
 
-extern volatile sig_atomic_t g_signals;
-#define SIG_INT_BIT (1 << 0)
-#define SIG_ALRM_BIT (1 << 1)
+#define ICMP_TYPE_ECHO_REPLY 0
+#define ICMP_TYPE_DEST_UNREACH 3
+#define ICMP_TYPE_SOURCE_QUENCH 4
+#define ICMP_TYPE_REDIRECT 5
+#define ICMP_TYPE_ECHO_REQUEST 8
+#define ICMP_TYPE_TIME_EXCEEDED 11
+#define ICMP_TYPE_PARAM_PROBLEM 12
+#define ICMP_TYPE_TIMESTAMP 13
+#define ICMP_TYPE_ADDRESS 17
 
+extern volatile sig_atomic_t g_stop; /* set by SIGINT */
+extern volatile sig_atomic_t g_tick; /* set by SIGALRM, once per second */
 
-typedef struct rtt_stat_s {
-	double min;
-	double max;
-	double sum;
-	double sum_squared;
-} rtt_stat_t;
-
-typedef enum icmp_filter_e {
-	ICMP_FOR_US = 0,
-	ICMP_ANOMALY = 1,
-	ICMP_OUR_REQUEST = 2,
-	ICMP_BAD_CHECKSUM = 3
-} icmp_filter_t;
-
-typedef struct response_s {
-	char recv_buffer[BUFFER_SIZE];
-	struct sockaddr_in src_addr;
-	socklen_t src_len;
-	ssize_t send_bytes;
-	ssize_t recv_bytes;
-} response_t;
-
+/* Echo request as sent: multi-byte fields are in network byte order */
 typedef struct icmp_s {
 	uint8_t type;
 	uint8_t code;
@@ -62,37 +60,130 @@ typedef struct icmp_s {
 	uint8_t payload[PAYLOAD_SIZE];
 } icmp_t;
 
+typedef struct received_s {
+	uint8_t buffer[BUFFER_SIZE];
+	size_t length;
+	struct in_addr from;
+} received_t;
+
+typedef enum packet_kind_e {
+	PACKET_IGNORED = 0,
+	PACKET_TOO_SHORT,
+	PACKET_ECHO_REPLY,
+	PACKET_ICMP_ERROR
+} packet_kind_t;
+
+/* Result of classify_packet; the pointers point into the received buffer */
+typedef struct packet_s {
+	packet_kind_t kind;
+	const uint8_t *icmp;
+	size_t icmp_len;			/* ICMP header + data, the "N bytes" printed */
+	uint8_t ttl;
+	uint8_t type;
+	uint8_t code;
+	uint16_t sequence;			/* host order; for an error, the quoted request's */
+	bool checksum_ok;
+	const uint8_t *quoted_ip;	/* PACKET_ICMP_ERROR only, NULL otherwise */
+	size_t quoted_len;			/* bytes from quoted_ip to the end of the packet */
+} packet_t;
+
+typedef struct rtt_s {
+	bool valid;
+	double ms;
+} rtt_t;
+
+typedef struct stats_s {
+	size_t transmitted;
+	size_t received;
+	size_t duplicates;
+	size_t timed;				/* replies with a usable timestamp */
+	double min;
+	double max;
+	double sum;
+	double sum_squared;
+	uint8_t seen[SEQUENCE_COUNT / 8];	/* one bit per sequence number */
+} stats_t;
+
+typedef struct options_s {
+	bool verbose;
+	int ttl;
+	const char *target;
+} options_t;
+
+typedef enum parse_result_e {
+	PARSE_OK = 0,
+	PARSE_HELP,
+	PARSE_ERROR
+} parse_result_t;
+
 typedef struct ping_s {
+	options_t opts;
 	int socket_fd;
-	char *target;
-	char resolved_target[INET_ADDRSTRLEN];
+	uint16_t ident;
+	uint16_t next_sequence;
 	struct sockaddr_in dest_addr;
-	int verbose_flag;
-	int packet_sent;
-	int packet_received;
-	rtt_stat_t stats;
+	char dest_ip[INET_ADDRSTRLEN];
+	char hostname[HOSTNAME_SIZE];
+	sigset_t wait_mask;			/* signal mask used while waiting in pselect */
+	stats_t stats;
 } ping_t;
 
-void set_sigaction(void);
+#ifdef DEBUG
+# define DEBUG_TXT RED "DEBUG" RESET
+void debug(const char *func, int line, const char *fmt, ...)
+	__attribute__((format(printf, 3, 4)));
+void print_bytes(const uint8_t *buf, size_t len);
+# define PING_DEBUG(...) debug(__func__, __LINE__, __VA_ARGS__)
+# define PING_PRINT_BYTES(buf, len) print_bytes(buf, len)
+#else
+# define PING_DEBUG(...) ((void)0)
+# define PING_PRINT_BYTES(buf, len) ((void)0)
+#endif
+
+/* signal.c */
+int setup_signals(ping_t *ping);
 int start_timer(void);
+void deliver_pending_signals(const ping_t *ping);
 
-int parse_ping(int ac, char **av, ping_t *p);
-int resolve_addr(ping_t *p);
-int create_icmp_datagram(icmp_t *datagram);
-int ping_send(ping_t *def, icmp_t *datagram, response_t *response);
-uint16_t calculate_checksum(void *data, size_t len);
-icmp_t *get_reply_icmp(response_t *response);
-size_t get_ip_header_size(response_t *response);
-int check_icmp_type(response_t *response);
+/* parser.c */
+parse_result_t parse_options(int ac, char **av, options_t *opts);
+int resolve_target(ping_t *ping);
 
-void print_verbose_error(response_t *response, int icmp_type);
-double print_recv_packet(response_t *response);
-void print_exiting_stats(ping_t *def);
-void print_bytes(response_t *response);
-void debug(char *msg);
-void fatal(char *msg);
-void usage(char *program_name, char *call_position);
+/* packet.c: pure functions, no I/O */
+uint16_t icmp_checksum(const uint8_t *data, size_t len);
+icmp_t build_echo_request(uint16_t ident, uint16_t sequence,
+						  struct timespec sent_at);
+packet_t classify_packet(const uint8_t *buf, size_t len, uint16_t ident,
+						 struct in_addr dest);
+rtt_t compute_rtt(const packet_t *reply, struct timespec now);
 
-void cleanup(ping_t *p);
+/* stats.c */
+void stats_init(stats_t *stats);
+void stats_record_sent(stats_t *stats, uint16_t sequence);
+bool stats_is_duplicate(const stats_t *stats, uint16_t sequence);
+void stats_record_reply(stats_t *stats, uint16_t sequence);
+void stats_record_rtt(stats_t *stats, double rtt_ms);
+int stats_loss_percent(const stats_t *stats);
+double stats_average(const stats_t *stats);
+double stats_stddev(const stats_t *stats);
+
+/* datagram.c */
+int open_socket(ping_t *ping);
+void close_socket(ping_t *ping);
+int send_echo_request(ping_t *ping);
+int wait_for_packet(const ping_t *ping);
+int receive_packet(const ping_t *ping, received_t *rx);
+
+/* utils.c */
+void print_ping_header(const ping_t *ping);
+void print_echo_reply(const packet_t *reply, struct in_addr from, rtt_t rtt,
+					  bool duplicate);
+void print_icmp_error(const packet_t *error, struct in_addr from, bool verbose);
+void print_packet_too_short(size_t len, struct in_addr from);
+void print_checksum_mismatch(struct in_addr from);
+void print_statistics(const ping_t *ping);
+void print_help(const char *program_name);
+void print_usage_hint(const char *program_name);
+void print_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #endif

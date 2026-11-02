@@ -17,10 +17,16 @@ LDLIBS      := -lm
 
 # Mode debug : `make DEBUG=1`
 ifeq ($(DEBUG),1)
-    CFLAGS  += -g3 -O0 -fsanitize=address,undefined
+    CFLAGS  += -O0 -fsanitize=address,undefined
     LDFLAGS += -fsanitize=address,undefined
+    CPPFLAGS += -DDEBUG
 else
     CFLAGS  += -O2
+endif
+
+# Packets leave with TTL 1 : `make TTL_TEST=1`
+ifeq ($(TTL_TEST),1)
+    CPPFLAGS += -DTTL_TEST
 endif
 
 # ---------------------------------------------------------------------------- #
@@ -38,6 +44,17 @@ SRCS        := $(shell find $(SRC_DIR) -name '*.c' 2>/dev/null)
 OBJS        := $(SRCS:$(SRC_DIR)/%.c=$(OBJ_DIR)/%.o)
 DEPS        := $(OBJS:.o=.d)
 
+# Unit tests (tests/*.c bring their own main)
+TEST_NAME   := ft_ping_tests
+TEST_DIR    := tests
+TEST_SRCS   := $(wildcard $(TEST_DIR)/*.c)
+TEST_OBJS   := $(TEST_SRCS:$(TEST_DIR)/%.c=$(OBJ_DIR)/tests/%.o)
+LIB_OBJS    := $(filter-out $(OBJ_DIR)/main.o,$(OBJS))
+DEPS        += $(TEST_OBJS:.o=.d)
+
+# Records the compile flags so a flag change rebuilds every object
+FLAGS_STAMP := $(OBJ_DIR)/.flags
+
 # ---------------------------------------------------------------------------- #
 #  Couleurs                                                                    #
 # ---------------------------------------------------------------------------- #
@@ -50,19 +67,38 @@ RESET       := \033[0m
 # ---------------------------------------------------------------------------- #
 #  Règles principales                                                          #
 # ---------------------------------------------------------------------------- #
-.PHONY: all clean fclean re debug setcap help
+.PHONY: all clean fclean re debug ttltest test setcap help FORCE
 
 all: $(NAME)
 
-$(NAME): $(OBJS)
+FORCE:
+
+$(FLAGS_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LDLIBS)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+$(NAME): $(OBJS) $(FLAGS_STAMP)
 	@printf "$(CYAN)→ Linking $(NAME)$(RESET)\n"
 	@$(CC) $(LDFLAGS) $(OBJS) $(LDLIBS) -o $@
 	@printf "$(GREEN)✓ $(NAME) built successfully$(RESET)\n"
 
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	@printf "$(YELLOW)→ Compiling$(RESET) %s\n" "$<"
 	@$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/tests/%.o: $(TEST_DIR)/%.c $(FLAGS_STAMP)
+	@mkdir -p $(dir $@)
+	@printf "$(YELLOW)→ Compiling$(RESET) %s\n" "$<"
+	@$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(TEST_NAME): $(LIB_OBJS) $(TEST_OBJS) $(FLAGS_STAMP)
+	@printf "$(CYAN)→ Linking $(TEST_NAME)$(RESET)\n"
+	@$(CC) $(LDFLAGS) $(LIB_OBJS) $(TEST_OBJS) $(LDLIBS) -o $@
+
+test: $(TEST_NAME)
+	@./$(TEST_NAME)
 
 clean:
 	@printf "$(RED)→ Removing build objects$(RESET)\n"
@@ -70,7 +106,7 @@ clean:
 
 fclean: clean
 	@printf "$(RED)→ Removing $(NAME)$(RESET)\n"
-	@rm -f $(NAME)
+	@rm -f $(NAME) $(TEST_NAME)
 
 re: fclean all
 
@@ -79,7 +115,10 @@ re: fclean all
 # ---------------------------------------------------------------------------- #
 
 debug:
-	@$(MAKE) re DEBUG=1
+	@$(MAKE) --no-print-directory DEBUG=1
+
+ttltest:
+	@$(MAKE) --no-print-directory TTL_TEST=1
 
 setcap: $(NAME)
 	@printf "$(CYAN)→ Granting CAP_NET_RAW to $(NAME)$(RESET)\n"
@@ -92,7 +131,9 @@ help:
 	@printf "  $(GREEN)make clean$(RESET)    — remove object files\n"
 	@printf "  $(GREEN)make fclean$(RESET)   — remove objects + binary\n"
 	@printf "  $(GREEN)make re$(RESET)       — full rebuild\n"
-	@printf "  $(GREEN)make debug$(RESET)    — build with -g3 + asan + ubsan\n"
+	@printf "  $(GREEN)make debug$(RESET)    — build with -g3 + asan + ubsan + debug logs (-DDEBUG)\n"
+	@printf "  $(GREEN)make ttltest$(RESET)  — build with packets sent at TTL 1 (-DTTL_TEST)\n"
+	@printf "  $(GREEN)make test$(RESET)     — build and run the unit tests ($(TEST_NAME))\n"
 	@printf "  $(GREEN)make setcap$(RESET)   — allow running without sudo\n"
 	@printf "  $(GREEN)make help$(RESET)     — show this message\n"
 
